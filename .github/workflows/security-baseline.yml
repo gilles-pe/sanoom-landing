@@ -1,0 +1,74 @@
+name: Security baseline
+
+'on':
+  pull_request:
+  push:
+    branches: ['main', 'master', 'development']
+  schedule:
+    - cron: '45 4 * * *'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit to check; defaults to the event commit
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+# Include the caller so a reusable call never cancels its parent workflow.
+concurrency:
+  group: baseline-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}-${{ inputs.ref || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+      - run: python3 -m unittest discover -s .github/security -p 'test_*.py' -v
+
+  scan:
+    needs: self-test
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: [gitleaks, trivy, semgrep]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan without application installation or scripts
+        env:
+          SCANNER: ${{ matrix.scanner }}
+        run: python3 .github/security/scan.py "$SCANNER"
+
+  gate:
+    name: Security gate
+    if: ${{ always() }}
+    needs: [self-test, scan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every security check to succeed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          results = json.loads(os.environ['RESULTS'])
+          failed = [name for name, result in results.items() if result['result'] != 'success']
+          print('Failed, cancelled or skipped checks:', ', '.join(failed) or 'none')
+          sys.exit(bool(failed))
+          PY
